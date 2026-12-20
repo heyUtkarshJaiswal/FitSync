@@ -1,5 +1,5 @@
 from flask import Flask, request, jsonify, render_template
-import requests, socket, ipaddress, json, re
+import requests, socket, ipaddress, json, re, http.client, ssl, time
 from urllib.parse import urlparse, urljoin
 from bs4 import BeautifulSoup
 from catalog import connect, lookup
@@ -7,19 +7,44 @@ app=Flask(__name__)
 app.config['MAX_CONTENT_LENGTH']=4*1024*1024
 
 def fetch(url):
+    deadline = time.monotonic() + 25
     for _ in range(5):
-        p=urlparse(url)
-        if p.scheme not in ('http','https') or not p.hostname or p.username or p.password or p.port not in (None,80,443): raise ValueError('Enter a public product URL.')
-        if any(not ipaddress.ip_address(a[4][0]).is_global for a in socket.getaddrinfo(p.hostname,p.port or 443)): raise ValueError('Private network URLs are not allowed.')
-        with requests.get(url,headers={'User-Agent':'FitSync/1.0 (product metadata reader)','Accept':'text/html'},timeout=12,allow_redirects=False,stream=True) as r:
-            if r.is_redirect:
-                url=urljoin(url,r.headers['Location']); continue
-            r.raise_for_status()
-            data=bytearray()
-            for chunk in r.iter_content(65536):
+        p = urlparse(url)
+        if p.scheme not in ('http','https') or not p.hostname or p.username or p.password or p.port not in (None,80,443):
+            raise ValueError('Enter a public product URL.')
+        port = p.port or (443 if p.scheme == 'https' else 80)
+        addresses = socket.getaddrinfo(p.hostname, port, type=socket.SOCK_STREAM)
+        if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
+            raise ValueError('Private network URLs are not allowed.')
+        # Connect only to the validated numeric address; preserve TLS hostname.
+        address = addresses[0][4][0]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0: raise TimeoutError()
+        cls = http.client.HTTPSConnection if p.scheme == 'https' else http.client.HTTPConnection
+        conn = cls(p.hostname, port, timeout=min(8, remaining))
+        conn._create_connection = lambda addr, timeout=None, source_address=None: socket.create_connection((address, port), timeout, source_address)
+        try:
+            target = p.path or '/'
+            if p.query: target += '?' + p.query
+            conn.request('GET', target, headers={'User-Agent':'FitSync/1.0 (product metadata reader)','Accept':'text/html','Accept-Encoding':'identity'})
+            response = conn.getresponse()
+            if response.status in (301,302,303,307,308):
+                location = response.getheader('Location')
+                if not location: raise ValueError('Invalid redirect.')
+                url = urljoin(url, location)
+                continue
+            if response.status != 200: raise ValueError('Product unavailable.')
+            if 'text/html' not in response.getheader('Content-Type','').lower(): raise ValueError('Not an HTML page.')
+            data = bytearray()
+            while True:
+                if time.monotonic() >= deadline: raise TimeoutError()
+                chunk = response.read1(65536)
+                if not chunk: break
                 data.extend(chunk)
                 if len(data)>4000000: raise ValueError('Page is too large.')
             return BeautifulSoup(bytes(data),'html.parser'),url
+        finally:
+            conn.close()
     raise ValueError('Too many redirects.')
 
 def products(x):
