@@ -1,4 +1,9 @@
 # FitSync
+
+**Live demo:** https://fitsync-d2u8.onrender.com
+
+Hosted on Render's free tier; the first request after inactivity may take a minute.
+
 A brand-independent clothing size comparison prototype.
 
 ## Run locally
